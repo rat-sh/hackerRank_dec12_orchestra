@@ -28,30 +28,47 @@ def allocate(request: dict[str, str], metrics: list[dict[str, Any]],
 
     allocations = []
     remaining = budget
-    for metric in candidates:
-        if remaining <= 0:
+    if request.get("_exclusive_reservation"):
+        # A reservation is indivisible: choose one positive, feasible full booking.
+        for metric in candidates:
+            key = (metric["ad_id"], metric["scope_id"])
+            placement = caps.get(key, {})
+            reservation = metric.get("reservation_price_usd")
+            if reservation is None or reservation <= 0 or reservation > remaining or placement.get("hard_stop"):
+                continue
+            if placement.get("cap_usd") is not None and reservation > float(placement["cap_usd"]) + 1e-9:
+                continue
+            if metric["scope_id"] in scope_remaining and reservation > scope_remaining[metric["scope_id"]] + 1e-9:
+                continue
+            allocations.append({"ad_variant_id": metric["ad_id"], "scope": {"scope_id": metric["scope_id"]},
+                                "allocation_usd": round(float(reservation), 2)})
+            remaining = round(remaining - float(reservation), 2)
             break
-        key = (metric["ad_id"], metric["scope_id"])
-        placement = caps.get(key, {})
-        if placement.get("hard_stop"):
-            continue
-        ad_cap = placement.get("ad_cap_usd")
-        placement_cap = placement.get("cap_usd")
-        amount = remaining
-        if ad_cap is not None:
-            amount = min(amount, max(0.0, float(ad_cap)))
-        if placement_cap is not None:
-            amount = min(amount, max(0.0, float(placement_cap)))
-        if metric["scope_id"] in scope_remaining:
-            amount = min(amount, scope_remaining[metric["scope_id"]])
-        amount = round(amount, 2)
-        if amount <= 0:
-            continue
-        allocations.append({"ad_variant_id": metric["ad_id"], "scope": {"scope_id": metric["scope_id"]},
-                            "allocation_usd": amount})
-        remaining = round(remaining - amount, 2)
-        if metric["scope_id"] in scope_remaining:
-            scope_remaining[metric["scope_id"]] = round(scope_remaining[metric["scope_id"]] - amount, 2)
+    else:
+        for metric in candidates:
+            if remaining <= 0:
+                break
+            key = (metric["ad_id"], metric["scope_id"])
+            placement = caps.get(key, {})
+            if placement.get("hard_stop"):
+                continue
+            ad_cap = placement.get("ad_cap_usd")
+            placement_cap = placement.get("cap_usd")
+            amount = remaining
+            if ad_cap is not None:
+                amount = min(amount, max(0.0, float(ad_cap)))
+            if placement_cap is not None:
+                amount = min(amount, max(0.0, float(placement_cap)))
+            if metric["scope_id"] in scope_remaining:
+                amount = min(amount, scope_remaining[metric["scope_id"]])
+            amount = round(amount, 2)
+            if amount <= 0:
+                continue
+            allocations.append({"ad_variant_id": metric["ad_id"], "scope": {"scope_id": metric["scope_id"]},
+                                "allocation_usd": amount})
+            remaining = round(remaining - amount, 2)
+            if metric["scope_id"] in scope_remaining:
+                scope_remaining[metric["scope_id"]] = round(scope_remaining[metric["scope_id"]] - amount, 2)
 
     guardrails = []
     for metric in metrics:
@@ -67,6 +84,8 @@ def allocate(request: dict[str, str], metrics: list[dict[str, Any]],
             "guardrail": "pass" if metric["meets_limit"] is True else
                          "fail" if metric["meets_limit"] is False else "unknown",
             "eligible_for_funding": is_guardrail_pass(metric) and not placement.get("hard_stop", False),
+            "minimum_confirmed_outcomes": metric.get("minimum_confirmed_outcomes"),
+            "meets_minimum_confirmed_outcomes": metric.get("meets_minimum_confirmed_outcomes"),
             "cap_usd": placement.get("cap_usd"),
             "limit_sources": placement.get("source_ids", []),
             "hard_stop": placement.get("hard_stop", False),

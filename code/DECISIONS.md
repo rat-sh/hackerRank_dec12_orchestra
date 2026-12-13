@@ -3,8 +3,8 @@
 | ID | Decision | Status | One-line reason |
 |---|---|---|---|
 | D-001 | Use a per-case orchestrator and focused evidence tools | proposed | Keeps retrieval explicit and makes each case independently traceable. |
-| D-002 | Use an LLM/multimodal layer for request and creative interpretation, with caching | proposed | Language and media need interpretation; caching may reduce repeated work and cost. |
-| D-003 | Keep metric calculations and allocation deterministic | proposed | Makes budgets, limits, and reported values reproducible. |
+| D-002 | Use an LLM/multimodal layer for request and creative interpretation, with caching | accepted | User approved the provider/model and scope; assets are cached by SHA-256. |
+| D-003 | Keep metric calculations and allocation deterministic | accepted | User explicitly restricted LLM output to interpretation, recommendations, and rationales. |
 | D-004 | Apply the request cutoff to evidence; treat pending nulls as unknown and aggregate A/B arms across deliveries | proposed | Prevents later snapshots from leaking into the decision and preserves test-arm data. |
 | D-005 | Enforce effective/reported cutoffs, scope caps, ad caps, and remaining capacity | accepted | These constraints were directly specified by the user. |
 | D-006 | Resolve repeated limit records by latest eligible effective date, then report date; preserve nonconflicting dated test terms | proposed | Uses only known records while handling both changed caps and test logistics. |
@@ -20,6 +20,9 @@
 | D-016 | Apply inclusive secondary operators and fail closed on unknown guardrails | proposed | Honors the exact client threshold and avoids treating pending evidence as zero. |
 | D-017 | Parse question and limit prose into a typed, validated rule schema | proposed | Makes caps, hard stops, and test terms explicit and traceable. |
 | D-018 | Compare every sample case's allocations, remainder, and guardrails | proposed | Shows agreement and groups any mismatch causes across the worked samples. |
+| D-019 | Use OpenAI GPT-5.4-mini and environment-based credentials/model selection | accepted | Explicitly approved by the user. |
+| D-020 | Enforce a shared $10 API budget across tests, retries, media analysis, and transcription | accepted | Prevents the approved test run from exceeding the user's total cap. |
+| D-021 | Preserve unresolved text conditions and never turn gated test requests into unconditional plans | accepted | 500-case audit found conditional requests and alternative capacity quotes. |
 
 ## Recording rules
 
@@ -103,6 +106,7 @@
 - Trade-off: Some capacity constraints may be in units described in `reason`, so a mapping from proposed dollars to reserved units may need evidence or remain unresolved.
 - Revisit if: The challenge defines a different as-of interpretation or provides a new constraint source.
 - Status: accepted
+
 - How to explain it in the interview: We filter limits by both dates first. Then the plan has to fit the request budget, the scope cap, the ad cap, and the available capacity.
 
 ## D-006: Precedence for repeated limits and dated test terms
@@ -299,3 +303,59 @@
 - Revisit if: The sample contract or required comparison dimensions change.
 - Status: proposed
 - How to explain it in the interview: The comparator normalizes each decision outcome so CSV formatting does not affect the result. It lists each case and groups any mismatches by allocation, budget, or guardrail cause.
+
+## D-019: OpenAI GPT-5.4-mini with environment-based configuration
+- Date and time (IST): 2026-12-13 12:59
+- Phase: LLM implementation
+- Problem: Select the approved model and configuration source for interpretation and creative analysis.
+- Chosen: OpenAI Responses API with `OPENAI_API_KEY` and `OPENAI_MODEL`; transcription uses `OPENAI_TRANSCRIPTION_MODEL` (default `gpt-transcribe`).
+- Why: Explicit user approval.
+- Decided by: User
+- Evidence: User instruction in the 2026-12-13 turn.
+- Trade-off: Live tests require those environment variables to be present in the runner.
+- Status: accepted
+
+## D-020: Enforce a $10 persistent total API spend cap
+- Date and time (IST): 2026-12-13 12:59
+- Phase: LLM implementation and usage accounting
+- Problem: Bound API charges including test requests, retries, media interpretation, and transcription.
+- Chosen: Reserve worst-case request cost in a persistent `sample_output/llm_usage.json` ledger before each API call; settle on usage, charge a failed request's reservation, and reject calls that would exceed $10.
+- Why: Explicit user approval; uncertain timeouts may still be billed.
+- Decided by: User
+- Evidence: User instruction in the 2026-12-13 turn; official model and transcription rates are encoded in `code/llm_layer.py`.
+- Trade-off: Conservative reservations may stop work before the actual bill reaches $10.
+- Status: accepted
+
+## D-021: Preserve unresolved question conditions and alternatives
+- Date and time (IST): 2026-12-13 12:59
+- Phase: Deterministic audit
+- Problem: Avoid collapsing different test capacities or making conditional test requests unconditional.
+- Chosen: Keep differing capacity values unresolved with a warning; retain explicit question condition clauses in the typed trace; suppress deterministic test suggestions when the question gates them with `only if`, `unless`, `provided that`, or `subject to`.
+- Why: 500-case dry run found two conflicts caused by alternative capacity quotes and explicit conditional test instructions.
+- Decided by: Codex implementation under the user's general-rule-only instruction.
+- Evidence: `case_433`/`case_459` capacity alternatives; question clauses such as gated follow-up tests. Sample comparator remains 37/37.
+- Trade-off: The deterministic engine captures raw question conditions but does not interpret every free-text condition into eligibility; unresolved conditions remain visible for the language layer.
+- Status: accepted
+
+## D-022: Parse signed net-value terms and minimum outcome gates with cutoff checks
+- Date and time (IST): 2026-12-13 13:23
+- Phase: Deterministic audit corrections
+- Problem: Sixteen net-value requests had blank CSV outcome values even though eligible per-ad contribution terms were supplied in the request or signed ad-limit record; minimum-confirmed-outcome clauses also need to gate funding.
+- Chosen: Parse only signed/published terms effective and reported by `as_of`; ignore unapproved/future revisions. For reservation questions, use the question's floor projection formula and reserve the full booking as one alternative. Apply numeric minimum-confirmed-outcome gates in the deterministic guardrail path.
+- Why: These are explicit, typed conditions with numeric values and source evidence, so general cutoff-aware rules can apply them without case-specific exceptions.
+- Decided by: Codex under the user's general-rule-only instruction.
+- Evidence: `case_36` request contribution terms; `case_59` signed records `ad-limit_737` and `ad-limit_739`; regression tests in `code/tests/test_engine.py`; 37-case comparator and 500-request dry run.
+- Trade-off: Creative approval and other free-text conditions remain unresolved until a reviewable typed extractor is approved.
+- Revisit if: The output/evidence contract changes or the user approves structured extraction of the remaining condition clauses.
+- Status: implemented
+- How to explain it in the interview: Explicit signed numeric conditions are cutoff-filtered, source-linked, parsed into typed fields, and applied by deterministic metric and allocation code.
+
+## D-023: Proposed structured extraction of remaining free-text conditions
+- Date and time (IST): 2026-12-13 13:23
+- Phase: Pending user approval
+- Problem: Remaining partial-rule cases include creative-clearance requirements, conditional eligibility, test logistics, evidence-version rules, and ambiguous alternatives.
+- Proposed: Have the LLM return only a schema-validated condition record containing `source_id`, exact `quote`, character `start/end`, `condition_type`, target IDs, typed operator/value/unit, effective/reported dates if present, and a confidence/status field. Reject records unless the quoted span exactly matches the cited source, target IDs exist in the deterministic request context, numeric values and units validate, dates are cutoff-safe, and the condition type/value combination is in a closed allowlist. The deterministic engine applies only supported validated types; unsupported/ambiguous records remain unresolved and cannot alter metrics or allocations. Keep model output, citations, validation result, and application decision in the trace. Creative-feature interpretation may be surfaced for human review; it must not independently set eligibility or spend.
+- Decided by: Pending user approval.
+- Evidence: 500-case partial-rule clause grouping from `sample_output/audit500/partial_groups.py`; source-backed approval and prohibition examples in limit records.
+- Status: proposed; no LLM condition extraction implemented or called.
+- How to explain it in the interview: The LLM proposes cited, exact-quote structured conditions; deterministic validation admits a narrow set of typed rules, while anything ambiguous stays out of the allocation path.

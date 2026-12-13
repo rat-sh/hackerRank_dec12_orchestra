@@ -39,6 +39,75 @@ def _unique_number(values: list[float], name: str, errors: list[str]) -> float |
     return unique[0] if unique else None
 
 
+def _extract_net_value_terms(question: str, limits: tuple[Any, ...], as_of: str) -> tuple[NetValueTerm, ...]:
+    """Read signed per-ad contribution terms from cutoff-visible request/limit records."""
+    try:
+        cutoff = date.fromisoformat(as_of)
+    except ValueError:
+        return ()
+    found: list[NetValueTerm] = []
+    unsafe = re.compile(r"\b(?:unapproved|not approved|draft|proposed|next[ -]cycle|future revision|superseded)\b", re.I)
+    ad_value = re.compile(
+        r"\$\s*([\d,]+(?:\.\d{1,2})?)\s*(?:per qualifying\s+(?:unit|order)\s+)?(?:for|to)\s+(ad_[A-Za-z0-9_-]+)", re.I)
+    for sentence in (s.strip() for s in re.split(r"(?<=[.!?])\s+", question) if s.strip()):
+        if not re.search(r"\b(?:signed|published)\b.*\bcontribution\b|\bcontribution terms\b", sentence, re.I):
+            continue
+        if unsafe.search(sentence):
+            continue
+        effective_match = re.search(
+            r"\b(?:published\s+and\s+)?effective\s+on\s+(20\d{2}-\d{2}-\d{2})\b", sentence, re.I)
+        if not effective_match:
+            continue
+        try:
+            effective = date.fromisoformat(effective_match.group(1))
+        except ValueError:
+            continue
+        if effective > cutoff:
+            continue
+        for match in ad_value.finditer(sentence):
+            found.append(NetValueTerm(match.group(2), float(match.group(1).replace(",", "")),
+                                      "question", sentence, effective.isoformat(), as_of))
+
+    for record in limits:
+        if not getattr(record, "fundable", False):
+            continue
+        try:
+            effective = date.fromisoformat(record.effective_on)
+            reported = date.fromisoformat(record.reported_on)
+        except (TypeError, ValueError):
+            continue
+        if effective > cutoff or reported > cutoff:
+            continue
+        raw = record.reason or ""
+        if not re.search(r"\bsigned\b", raw, re.I):
+            continue
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", raw) if s.strip()]
+        booking = re.search(r"\bfull\s+\$\s*([\d,]+(?:\.\d{1,2})?)\s+booking\b", raw, re.I)
+        reservation = float(booking.group(1).replace(",", "")) if booking else None
+        for sentence in sentences:
+            if unsafe.search(sentence):
+                continue
+            contribution = re.search(
+                r"\bcontribution\s+is\s+\$\s*([\d,]+(?:\.\d{1,2})?)\s+per qualifying\s+(?:unit|order)\b",
+                sentence, re.I)
+            if contribution:
+                found.append(NetValueTerm(record.ad_id, float(contribution.group(1).replace(",", "")),
+                                          record.source_id, sentence, effective.isoformat(), reported.isoformat(),
+                                          record.scope_id, reservation))
+
+    grouped: dict[tuple[str, str | None], list[NetValueTerm]] = {}
+    for term in found:
+        grouped.setdefault((term.ad_id, term.scope_id), []).append(term)
+    resolved: list[NetValueTerm] = []
+    for candidates in grouped.values():
+        latest_date = max((x.effective_on, x.reported_on) for x in candidates)
+        latest = [x for x in candidates if (x.effective_on, x.reported_on) == latest_date]
+        if len({(x.contribution_usd, x.reservation_price_usd) for x in latest}) == 1:
+            # The user request has precedence over an equally dated source record.
+            resolved.append(sorted(latest, key=lambda x: (x.source_id != "question", x.source_id))[0])
+    return tuple(sorted(resolved, key=lambda x: (x.ad_id, x.scope_id or "", x.source_id)))
+
+
 @dataclass(frozen=True)
 class ParsedConstraint:
     source_id: str
@@ -49,6 +118,26 @@ class ParsedConstraint:
     remaining_capacity_unit: str = "unknown"
     requirements: tuple[str, ...] = ()
     prohibitions: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class QuestionCondition:
+    source_id: str
+    text: str
+    kind: str
+    parsed_value: str | None = None
+
+
+@dataclass(frozen=True)
+class NetValueTerm:
+    ad_id: str
+    contribution_usd: float
+    source_id: str
+    quote: str
+    effective_on: str
+    reported_on: str
+    scope_id: str | None = None
+    reservation_price_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +152,7 @@ class TestTerms:
     dates: tuple[str, ...] = ()
     requested_by_question: bool = False
     source_ids: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
 
     @property
     def total_cost_usd(self) -> float | None:
@@ -80,6 +170,11 @@ class ParsedRules:
     secondary_limit: float
     test_terms: TestTerms
     constraints: tuple[ParsedConstraint, ...]
+    question_conditions: tuple[QuestionCondition, ...]
+    minimum_confirmed_outcomes: int | None
+    net_value_terms: tuple[NetValueTerm, ...]
+    net_value_projection_formula: str | None
+    exclusive_reservation: bool
     closed_regions: tuple[str, ...]
     assumptions: tuple[str, ...]
     errors: tuple[str, ...]
@@ -166,7 +261,18 @@ def _extract_test_terms(question: str, limits: tuple[Any, ...], request: dict[st
     arm_cost = _unique_number(arm_costs, "test media per arm", errors)
     setup_fee = _unique_number(setup_fees, "test setup fee", errors)
     sample = _unique_number(samples, "minimum sample per arm", errors)
-    capacity = _unique_number(capacities, "available capacity per arm", errors)
+    # Capacity values can describe different ads, slots, or explicitly alternative
+    # plans. Never collapse those into one usable request-level number.
+    unique_capacities = sorted(set(capacities))
+    capacity_warnings: list[str] = []
+    if len(unique_capacities) > 1:
+        capacity = None
+        capacity_warnings.append(
+            "multiple available-capacity values describe different records or alternatives; "
+            "capacity left unresolved and raw source text retained"
+        )
+    else:
+        capacity = unique_capacities[0] if unique_capacities else None
     daily_capacity = _unique_number(daily, "assignments per arm per day", errors)
     delivery = _unique_number(delivery_days, "delivery days", errors)
     reporting = _unique_number(reporting_days, "reporting days", errors)
@@ -202,7 +308,7 @@ def _extract_test_terms(question: str, limits: tuple[Any, ...], request: dict[st
         delivery_days=int(delivery) if delivery is not None and delivery.is_integer() else None,
         reporting_days=int(reporting) if reporting is not None and reporting.is_integer() else None,
         dates=tuple(sorted(dates)), requested_by_question=test_requested,
-        source_ids=tuple(sorted(sources)),
+        source_ids=tuple(sorted(sources)), warnings=tuple(capacity_warnings),
     )
 
 
@@ -226,6 +332,25 @@ def parse_rules(request: dict[str, str], limits: tuple[Any, ...]) -> ParsedRules
     assumptions: list[str] = []
     closed_regions: set[str] = set()
     question = request.get("question", "")
+    question_conditions = []
+    condition_rx = re.compile(
+        r"\b(?:only\s+if|unless|provided\s+that|subject\s+to|approval\s+requires?|"
+        r"(?:must|may\s+only|do\s+not|cannot|not\s+approved|require\s+at\s+least))\b", re.I)
+    for sentence in (part.strip() for part in re.split(r"(?<=[.!?])\s+", question) if part.strip()):
+        match = condition_rx.search(sentence)
+        if match:
+            marker = match.group(0).casefold()
+            kind = "conditional" if marker in {"only if", "unless", "provided that", "subject to"} else "approval_or_requirement"
+            threshold_match = re.search(
+                r"\b(?:require|requires|need|needs|must have)\s+at least\s+(" + _NUM +
+                r")\s+(?:confirmed\s+)?(?:qualifying\s+)?outcomes?\s+before\s+fund(?:ing)?\b",
+                sentence, re.I)
+            if threshold_match:
+                kind = "minimum_confirmed_outcomes"
+                parsed_value = str(int(_number(threshold_match.group(1))))
+            else:
+                parsed_value = None
+            question_conditions.append(QuestionCondition("question", sentence, kind, parsed_value))
     for pattern in (
         r"\b([A-Z][A-Za-z]+(?:[ -][A-Z][A-Za-z]+){0,2})\s+(?:is|are)\s+(?:closed|unavailable|out of scope)\b",
         r"\b(?:out of|no more)\s+([A-Z][A-Za-z]+(?:[ -][A-Z][A-Za-z]+){0,2})\s+(?:delivery|pickup|booking|appointment|inventory)\s+slots?\b",
@@ -259,12 +384,27 @@ def parse_rules(request: dict[str, str], limits: tuple[Any, ...]) -> ParsedRules
                 closed_regions.add(match.group(1))
 
     terms = _extract_test_terms(question, limits, request, errors)
+    outcome_floors = [int(c.parsed_value) for c in question_conditions
+                      if c.kind == "minimum_confirmed_outcomes" and c.parsed_value is not None]
+    minimum_confirmed_outcomes = _unique_number(outcome_floors, "minimum confirmed outcomes before funding", errors)
+    net_value_terms = _extract_net_value_terms(question, limits, request.get("as_of", ""))
+    projection_formula = None
+    if (re.search(r"\bproject\b", question, re.I)
+            and re.search(r"\breservation price\b", question, re.I)
+            and re.search(r"\bhistorical outcomes per historical ad dollar\b", question, re.I)
+            and re.search(r"\bround(?:ing)? down\b", question, re.I)):
+        projection_formula = "floor(reservation_price_usd * historical_qualifying_outcomes / historical_spend_usd)"
+    exclusive_reservation = bool(projection_formula and re.search(
+        r"\b(?:full[ -]budget alternatives|use at most one)\b", question, re.I))
     if terms.media_per_arm_usd is not None and terms.minimum_sample_per_arm is not None:
         if terms.available_capacity_per_arm is not None and terms.minimum_sample_per_arm > terms.available_capacity_per_arm:
             errors.append("minimum sample per arm exceeds stated per-arm capacity")
     assumptions.append("remaining_capacity is interpreted as additional qualifying outcomes when no more specific unit is stated")
-    status = "invalid" if errors else "partial" if any(c.requirements for c in constraints) else "valid"
+    status = ("invalid" if errors else "partial"
+              if any(c.requirements for c in constraints) or terms.warnings or question_conditions else "valid")
     return ParsedRules("1.0", request.get("case_id", ""), request.get("as_of", ""),
                        request.get("decision_deadline") or None, objective, operator, limit, terms,
-                       tuple(constraints), tuple(sorted(closed_regions)), tuple(assumptions),
+                       tuple(constraints), tuple(question_conditions), int(minimum_confirmed_outcomes)
+                       if minimum_confirmed_outcomes is not None else None, net_value_terms, projection_formula,
+                       exclusive_reservation, tuple(sorted(closed_regions)), tuple(assumptions),
                        tuple(errors), status, question)

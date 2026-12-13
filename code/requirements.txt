@@ -1,2 +1,5 @@
 # Runtime: CPython 3.12
-# Dependencies: Python standard library only; no third-party packages required.
+openai>=2.6,<3
+pydantic>=2.10,<3
+Pillow>=11,<13
+imageio-ffmpeg>=0.6,<1

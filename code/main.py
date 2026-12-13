@@ -14,6 +14,7 @@ from data_access import ReadOnlyDataAccess
 from limits import placement_caps
 from metrics import calculate_metrics
 from rules import ParsedRules, parse_rules
+from llm_layer import LLMEnhancer, usage_report
 
 
 OUTPUT_FIELDS = ["case_id", "allocations_json", "unallocated_budget_usd", "decision_metrics_json",
@@ -46,6 +47,16 @@ def _make_decision_metrics(metrics: list[dict[str, Any]], request: dict[str, str
                                 "meets_limit": metric["meets_limit"]}}
         if metric["value_per_spend"] is not None:
             record["primary"]["value_per_spend"] = metric["value_per_spend"]
+        if metric.get("unit_contribution_usd") is not None:
+            record["primary"].update({"unit_contribution_usd": metric["unit_contribution_usd"],
+                                      "contribution_source_id": metric["contribution_source_id"],
+                                      "contribution_quote": metric["contribution_quote"],
+                                      "projected_qualifying_outcomes": metric.get("projected_qualifying_outcomes"),
+                                      "reservation_price_usd": metric.get("reservation_price_usd"),
+                                      "projection_formula": metric.get("projection_formula")})
+        if metric.get("minimum_confirmed_outcomes") is not None:
+            record["primary"]["minimum_confirmed_outcomes"] = metric["minimum_confirmed_outcomes"]
+            record["primary"]["meets_minimum_confirmed_outcomes"] = metric["meets_minimum_confirmed_outcomes"]
         result.append(record)
     return result
 
@@ -114,6 +125,9 @@ def _arm_findings(ab_records: tuple[Any, ...], deliveries: tuple[Any, ...], outc
 
 
 def _proposed_test(question: str) -> bool:
+    # Do not turn a gated or contingent request into an unconditional test plan.
+    if re.search(r"\b(?:only\s+if|unless|provided\s+that|subject\s+to)\b", question, re.I):
+        return False
     return bool(re.search(r"\b(?:propose|proposed|draft|sketch|follow.up|testable|recommend)\b.{0,180}\b(?:test|experiment|trial)\b",
                           question, re.I | re.S))
 
@@ -142,7 +156,17 @@ def build_case(data: ReadOnlyDataAccess, request: dict[str, str]) -> tuple[dict[
     rules = parse_rules(request, limit_set.client)
     scopes, deliveries = scope_set.client, delivery_set.client
     closed_regions = {region.casefold() for region in rules.closed_regions}
-    metrics = calculate_metrics(request, scopes, deliveries, outcome_set.client, secondary_set.client)
+    request_metrics = dict(request)
+    request_metrics["_net_value_terms"] = [
+        {"ad_id": term.ad_id, "scope_id": term.scope_id, "contribution_usd": term.contribution_usd,
+         "source_id": term.source_id, "quote": term.quote,
+         "effective_on": term.effective_on, "reported_on": term.reported_on,
+         "reservation_price_usd": term.reservation_price_usd}
+        for term in rules.net_value_terms
+    ]
+    request_metrics["_net_value_projection_formula"] = rules.net_value_projection_formula
+    request_metrics["_minimum_confirmed_outcomes"] = rules.minimum_confirmed_outcomes
+    metrics = calculate_metrics(request_metrics, scopes, deliveries, outcome_set.client, secondary_set.client)
     caps = placement_caps(scopes, limit_set.client, metrics, rules)
     closed_scope_ids = {scope.scope_id for scope in scopes
                         if scope.region and scope.region.casefold() in closed_regions}
@@ -157,12 +181,17 @@ def build_case(data: ReadOnlyDataAccess, request: dict[str, str]) -> tuple[dict[
         allocation_valid &= float(request.get("budget_usd", "")) >= 0
         float(request.get("secondary_limit_pct", ""))
         if request.get("objective") == "net_value":
-            float(request.get("outcome_value_usd", ""))
+            if request.get("outcome_value_usd"):
+                float(request["outcome_value_usd"])
+            elif not rules.net_value_terms:
+                raise ValueError("net_value requires an outcome value or cutoff-valid signed per-ad contribution")
             float(request.get("incentive_cost_usd") or 0)
     except (TypeError, ValueError):
         allocation_valid = False
     if allocation_valid:
-        allocations, unallocated, guardrails = allocate(request, metrics, caps)
+        allocation_request = dict(request)
+        allocation_request["_exclusive_reservation"] = rules.exclusive_reservation
+        allocations, unallocated, guardrails = allocate(allocation_request, metrics, caps)
     else:
         allocations, unallocated = [], max(0.0, float(request.get("budget_usd") or 0))
         _, _, guardrails = allocate({**request, "budget_usd": "0"}, metrics, caps)
@@ -226,6 +255,8 @@ def build_case(data: ReadOnlyDataAccess, request: dict[str, str]) -> tuple[dict[
     for metric in metrics:
         refs.update({source_id: f"Performance evidence for {metric['ad_id']} in {metric['scope_id']}"
                      for source_id in metric["source_ids"]})
+    for term in rules.net_value_terms:
+        refs[term.source_id] = f"Signed per-ad contribution effective {term.effective_on}, reported {term.reported_on}: {term.quote}"
     for item in completed:
         refs.update({source_id: "Completed comparison assignment record" for source_id in item["source_ids"]})
     refs.update({record.source_id: "Applicable ad spend, capacity, approval, or test rule"
@@ -271,6 +302,8 @@ def _within_sample_output(path: Path, root: Path) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case-id")
+    parser.add_argument("--case-ids", nargs="+")
+    parser.add_argument("--llm", action="store_true", help="Enhance only interpretation, recommendations, and rationale")
     parser.add_argument("--requests", type=Path, default=Path("dataset/sample_marketing_requests.csv"))
     parser.add_argument("--dataset", type=Path, default=Path("dataset"))
     parser.add_argument("--output", type=Path, default=Path("sample_output/run/output.csv"))
@@ -282,12 +315,25 @@ def main() -> None:
     requests = _load_requests(args.requests)
     if args.case_id:
         requests = [request for request in requests if request["case_id"] == args.case_id]
+    if args.case_ids:
+        requested_ids = set(args.case_ids)
+        requests = [request for request in requests if request["case_id"] in requested_ids]
     if not requests:
         raise ValueError(f"No requests found for case_id {args.case_id!r}")
     data = ReadOnlyDataAccess(args.dataset)
+    enhancer = (LLMEnhancer(args.dataset, Path("sample_output/media_cache"),
+                            Path("sample_output/llm_usage.json"), cap_usd=10.0)
+                if args.llm else None)
+    calls_at_start = len(enhancer.budget.report()["calls"]) if enhancer else 0
     rows = []
     for request in requests:
         row, trace = build_case(data, request)
+        if enhancer:
+            calls_before = len(enhancer.budget.report()["calls"])
+            enhanced_row, llm_trace = enhancer.enhance_case(request, row, trace, data)
+            row = enhanced_row
+            trace["llm"] = llm_trace
+            trace["model_calls"] = len(enhancer.budget.report()["calls"]) - calls_before
         rows.append(row)
         (traces_path / f"{request['case_id']}.json").parent.mkdir(parents=True, exist_ok=True)
         (traces_path / f"{request['case_id']}.json").write_text(json.dumps(trace, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -297,7 +343,9 @@ def main() -> None:
         writer.writeheader()
         writer.writerows(rows)
     print(json.dumps({"request_count": len(rows), "output": str(output_path),
-                      "traces": str(traces_path), "model_calls": 0}, indent=2))
+                      "traces": str(traces_path),
+                      "model_calls": (len(enhancer.budget.report()["calls"]) - calls_at_start) if enhancer else 0,
+                      "llm_usage": usage_report(Path("sample_output/llm_usage.json")) if enhancer else None}, indent=2))
 
 
 if __name__ == "__main__":

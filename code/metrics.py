@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import math
 from typing import Any
 
 
@@ -49,6 +50,9 @@ def calculate_metrics(request: dict[str, str], scopes: tuple[Any, ...], deliveri
     objective = request["objective"]
     outcome_value = float(request.get("outcome_value_usd") or 0)
     incentive_cost = float(request.get("incentive_cost_usd") or 0)
+    unit_terms = request.get("_net_value_terms", ())
+    projection_formula = request.get("_net_value_projection_formula")
+    minimum_outcomes = request.get("_minimum_confirmed_outcomes")
     operator = request["secondary_operator"]
     limit = float(request["secondary_limit_pct"])
     result = []
@@ -59,7 +63,24 @@ def calculate_metrics(request: dict[str, str], scopes: tuple[Any, ...], deliveri
             primary = spend / count if count and group["outcome_known"] else None
             unit = "USD"
         elif objective == "net_value":
-            primary = count * (outcome_value - incentive_cost) - spend if count is not None else None
+            terms = [term for term in unit_terms if term["ad_id"] == ad_id
+                     and term.get("scope_id") in (None, scope_id)]
+            exact = [term for term in terms if term.get("scope_id") == scope_id]
+            unit_term = exact[-1] if exact else next((term for term in terms if term.get("scope_id") is None), None)
+            if unit_term and count is not None and projection_formula:
+                reservation = unit_term.get("reservation_price_usd")
+                if reservation is not None and spend > 0:
+                    projected = math.floor(float(reservation) * count / spend + 1e-12)
+                    primary = projected * (float(unit_term["contribution_usd"]) - incentive_cost) - float(reservation)
+                else:
+                    projected = None
+                    primary = None
+            elif unit_term and count is not None:
+                projected = None
+                primary = count * (float(unit_term["contribution_usd"]) - incentive_cost) - spend
+            else:
+                projected = None
+                primary = count * (outcome_value - incentive_cost) - spend if count is not None else None
             unit = "USD"
         else:  # max_confirmed_outcomes; parse_rules validates the supported objective set.
             primary = float(count) if count is not None else None
@@ -73,7 +94,7 @@ def calculate_metrics(request: dict[str, str], scopes: tuple[Any, ...], deliveri
             sec_status = "pending" if group["secondary_pending"] else "unavailable"
         else:
             sec_status = "confirmed" if denominator > 0 else "unavailable"
-        result.append({
+        metric = {
             "ad_id": ad_id, "scope_id": scope_id, "spend_usd": round(spend, 2),
             "fundable": group["fundable"],
             "qualifying_outcomes": count,
@@ -87,13 +108,26 @@ def calculate_metrics(request: dict[str, str], scopes: tuple[Any, ...], deliveri
             "secondary_status": sec_status, "secondary_operator": operator,
             "secondary_limit": limit, "meets_limit": meets,
             "source_ids": sorted(group["source_ids"]), "delivery_ids": sorted(group["delivery_ids"]),
-        })
+        }
+        if objective == "net_value" and unit_term:
+            metric["unit_contribution_usd"] = float(unit_term["contribution_usd"])
+            metric["contribution_source_id"] = unit_term["source_id"]
+            metric["contribution_quote"] = unit_term["quote"]
+            metric["reservation_price_usd"] = unit_term.get("reservation_price_usd")
+            metric["projected_qualifying_outcomes"] = projected
+            metric["projection_formula"] = projection_formula
+            metric["source_ids"] = sorted(set(metric["source_ids"]) | {unit_term["source_id"]})
+        if minimum_outcomes is not None:
+            metric["minimum_confirmed_outcomes"] = int(minimum_outcomes)
+            metric["meets_minimum_confirmed_outcomes"] = count is not None and count >= int(minimum_outcomes)
+        result.append(metric)
     return result
 
 
 def is_guardrail_pass(metric: dict[str, Any]) -> bool:
     return bool(metric.get("fundable", True) and metric["primary_value"] is not None
-                and metric["meets_limit"] is True)
+                and metric["meets_limit"] is True
+                and metric.get("meets_minimum_confirmed_outcomes", True) is True)
 
 
 def ranking_key(metric: dict[str, Any], objective: str) -> tuple[Any, ...]:
