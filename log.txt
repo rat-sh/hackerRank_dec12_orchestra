@@ -306,3 +306,30 @@ Branch: main
 Worktree: main checkout
 Parent Agent: none
 Artifacts: sample_output/audit500/output.csv and traces; sample_output/sample_comparison.md and .csv
+
+## [2026-12-13T13:49:19+05:30] Add signed creative clearance and condition extraction
+
+User Prompt:
+First commit, then write root output.csv from the current deterministic run as a safety version. Add per-candidate creative clearance for signed requirements effective and reported by as_of, with complies/does_not/unclear and image or timestamp evidence. Cache by media hash plus requirement and apply clearance as an eligibility gate for every qualifying case; do not fund unclear ads and flag them. Implement approved allocation-changing condition extraction with exact-quote validation and an allowlist. Test case_303, case_93, and case_86 live, show evidence and cost, preserve 37/37, record the changed decision, then stop.
+
+Agent Response Summary:
+Committed the pre-clearance implementation as 89ddad9 and copied its 500-row deterministic output to the ignored root output.csv safety path. Implemented the fail-closed clearance gate, media-plus-requirement cache, signed/cutoff/latest-record checks, and allowlisted condition extraction with exact-span validation and deterministic application. Offline tests pass and samples remain 37/37. Live calls were not made because OPENAI_API_KEY and OPENAI_MODEL are absent from the runner.
+
+Actions:
+- Commit: 89ddad9 Add deterministic pipeline and optional LLM layer.
+- Copied sample_output/audit500/output.csv to root output.csv; verified 500 rows and 500 unique case IDs. Generated file remains outside version control.
+- Added creative clearance and allocation-condition extraction/application paths, including exact quote and target checks, cutoff validation, SHA-256 plus requirement cache keys, and unclear/does_not funding blocks.
+- Added tests for exact-span rejection, allowlist application, cutoff/supersession handling, and per-placement fail-closed clearance. 22 tests pass.
+- Regenerated 37 sample rows and reran comparator: 37/37 matches, no failures.
+- Ran the three requested cases through fallback plumbing only: 0 model calls, $0.00 API cost, assessments are unclear and candidates are not funded. This is not a live test.
+- Updated code/README.md and code/DECISIONS.md (D-024/D-025). Live testing is pending environment configuration.
+
+Context:
+tool=Codex
+model=unavailable in session metadata
+Repo Root: D:\Downloads\hackerrank-orchestrate-december26-main\hackerrank-orchestrate-december26-main
+Branch: main
+Worktree: main checkout
+Parent Agent: none
+Artifacts: output.csv safety version; sample_output/clearance_offline3; sample_output/sample_comparison.md
+Open item: Runner currently lacks OPENAI_API_KEY and OPENAI_MODEL; no key was printed, stored, or logged.

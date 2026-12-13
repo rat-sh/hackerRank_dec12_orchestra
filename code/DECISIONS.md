@@ -357,5 +357,29 @@
 - Proposed: Have the LLM return only a schema-validated condition record containing `source_id`, exact `quote`, character `start/end`, `condition_type`, target IDs, typed operator/value/unit, effective/reported dates if present, and a confidence/status field. Reject records unless the quoted span exactly matches the cited source, target IDs exist in the deterministic request context, numeric values and units validate, dates are cutoff-safe, and the condition type/value combination is in a closed allowlist. The deterministic engine applies only supported validated types; unsupported/ambiguous records remain unresolved and cannot alter metrics or allocations. Keep model output, citations, validation result, and application decision in the trace. Creative-feature interpretation may be surfaced for human review; it must not independently set eligibility or spend.
 - Decided by: Pending user approval.
 - Evidence: 500-case partial-rule clause grouping from `sample_output/audit500/partial_groups.py`; source-backed approval and prohibition examples in limit records.
-- Status: proposed; no LLM condition extraction implemented or called.
+- Status: proposal superseded by D-024 after user approval.
 - How to explain it in the interview: The LLM proposes cited, exact-quote structured conditions; deterministic validation admits a narrow set of typed rules, while anything ambiguous stays out of the allocation path.
+
+## D-024: Apply only validated allocation-changing conditions from LLM extraction
+- Date and time (IST): 2026-12-13 13:48
+- Phase: Approved condition extraction
+- Problem: Free-text conditions can alter candidate eligibility or spend limits, while arbitrary model output must not directly alter allocations.
+- Chosen: Extract only `minimum_confirmed_outcomes`, `spend_cap_usd`, `hard_stop`, and `creative_clearance`. Require an exact quote with source offsets, a known source, existing target IDs, type-specific units/values, and cutoff-safe signed limit evidence where applicable. Code rejects invalid proposals and deterministically applies the accepted types. Unsupported condition types remain unresolved.
+- Why: Explicit user approval in the 2026-12-13 turn; exact-span and allowlist validation keep model interpretation reviewable.
+- Decided by: User approval; Codex implementation.
+- Evidence: `code/condition_rules.py`; tests in `code/tests/test_condition_rules.py`.
+- Trade-off: The allowlist intentionally leaves other allocation-sensitive prose unresolved until its semantics are added and tested.
+- Status: implemented; live provider validation pending environment configuration.
+- How to explain it in the interview: The model proposes exact quoted conditions, then code checks source spans, IDs, dates, types, values, and applies only a narrow deterministic rule set.
+
+## D-025: Gate funding on signed creative clearance
+- Date and time (IST): 2026-12-13 13:48
+- Phase: Multimodal eligibility
+- Problem: Signed placement requirements can require visual elements in the ad actually delivered; a generic hard stop cannot distinguish a compliant creative from a prohibited variant.
+- Chosen: For each latest signed cutoff-visible creative requirement and its ad/scope, inspect delivered media and return `complies`, `does_not`, or `unclear` with image-detail or video-timestamp evidence. Cache each result by media SHA-256 and exact requirement. Deterministic allocation code funds only `complies`; the other statuses block funding and appear in the trace/rationale.
+- Why: Explicit user instruction; uncertainty must not result in funding.
+- Decided by: User.
+- Evidence: User-requested cases `case_303`, `case_93`, and `case_86`; tests for the fail-closed gate and cutoff/supersession handling in `code/tests/test_engine.py`.
+- Trade-off: A missing asset or ambiguous visual assessment can reduce spend until reviewed.
+- Status: implemented offline; live tests pending `OPENAI_API_KEY` and `OPENAI_MODEL` in the runner.
+- How to explain it in the interview: A signed visual condition gets a cited assessment, and deterministic code uses that status only as a candidate eligibility gate.

@@ -53,6 +53,7 @@ def calculate_metrics(request: dict[str, str], scopes: tuple[Any, ...], deliveri
     unit_terms = request.get("_net_value_terms", ())
     projection_formula = request.get("_net_value_projection_formula")
     minimum_outcomes = request.get("_minimum_confirmed_outcomes")
+    minimum_by_ad = request.get("_minimum_confirmed_outcomes_by_ad", {})
     operator = request["secondary_operator"]
     limit = float(request["secondary_limit_pct"])
     result = []
@@ -117,9 +118,10 @@ def calculate_metrics(request: dict[str, str], scopes: tuple[Any, ...], deliveri
             metric["projected_qualifying_outcomes"] = projected
             metric["projection_formula"] = projection_formula
             metric["source_ids"] = sorted(set(metric["source_ids"]) | {unit_term["source_id"]})
-        if minimum_outcomes is not None:
-            metric["minimum_confirmed_outcomes"] = int(minimum_outcomes)
-            metric["meets_minimum_confirmed_outcomes"] = count is not None and count >= int(minimum_outcomes)
+        metric_minimum = minimum_by_ad.get(ad_id, minimum_outcomes)
+        if metric_minimum is not None:
+            metric["minimum_confirmed_outcomes"] = int(metric_minimum)
+            metric["meets_minimum_confirmed_outcomes"] = count is not None and count >= int(metric_minimum)
         result.append(metric)
     return result
 

@@ -57,6 +57,7 @@ def placement_caps(scopes: tuple[Any, ...], limits: tuple[Any, ...], metrics: li
             "source_ids": [latest.source_id], "reason": latest.reason,
             "requirements": list(constraint.requirements) if constraint else [],
             "prohibitions": list(constraint.prohibitions) if constraint else [],
+            "creative_requirements": list(constraint.creative_requirements) if constraint else [],
         }
     for key, metric in metric_by_key.items():
         if key not in resolved:
@@ -67,5 +68,6 @@ def placement_caps(scopes: tuple[Any, ...], limits: tuple[Any, ...], metrics: li
                 "ad_cap_usd": None, "remaining_capacity": None, "capacity_cap_usd": None,
                 "capacity_unit": "unknown", "hard_stop": False, "source_ids": [], "reason": None,
                 "requirements": [], "prohibitions": [],
+                "creative_requirements": [],
             }
     return resolved

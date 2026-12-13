@@ -39,6 +39,28 @@ def _unique_number(values: list[float], name: str, errors: list[str]) -> float |
     return unique[0] if unique else None
 
 
+def current_limit_records(limits: tuple[Any, ...], as_of: str) -> tuple[Any, ...]:
+    """Return the latest fundable limit record per ad/placement at the request cutoff."""
+    try:
+        cutoff = date.fromisoformat(as_of)
+    except ValueError:
+        return ()
+    grouped: dict[tuple[str, str], list[Any]] = {}
+    for record in limits:
+        if not getattr(record, "fundable", False):
+            continue
+        try:
+            effective = date.fromisoformat(record.effective_on)
+            reported = date.fromisoformat(record.reported_on)
+        except (TypeError, ValueError):
+            continue
+        if effective <= cutoff and reported <= cutoff:
+            grouped.setdefault((record.ad_id, record.scope_id), []).append(record)
+    latest = [max(records, key=lambda item: (item.effective_on, item.reported_on, item.source_id))
+              for records in grouped.values()]
+    return tuple(sorted(latest, key=lambda item: (item.ad_id, item.scope_id, item.source_id)))
+
+
 def _extract_net_value_terms(question: str, limits: tuple[Any, ...], as_of: str) -> tuple[NetValueTerm, ...]:
     """Read signed per-ad contribution terms from cutoff-visible request/limit records."""
     try:
@@ -118,6 +140,17 @@ class ParsedConstraint:
     remaining_capacity_unit: str = "unknown"
     requirements: tuple[str, ...] = ()
     prohibitions: tuple[str, ...] = ()
+    creative_requirements: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CreativeRequirement:
+    source_id: str
+    ad_id: str
+    scope_id: str
+    exact_quote: str
+    effective_on: str
+    reported_on: str
 
 
 @dataclass(frozen=True)
@@ -175,6 +208,7 @@ class ParsedRules:
     net_value_terms: tuple[NetValueTerm, ...]
     net_value_projection_formula: str | None
     exclusive_reservation: bool
+    creative_requirements: tuple[CreativeRequirement, ...]
     closed_regions: tuple[str, ...]
     assumptions: tuple[str, ...]
     errors: tuple[str, ...]
@@ -357,12 +391,40 @@ def parse_rules(request: dict[str, str], limits: tuple[Any, ...]) -> ParsedRules
         r"\bhas run out of\s+([A-Z][A-Za-z]+(?:[ -][A-Z][A-Za-z]+){0,2})\s+(?:delivery|pickup|booking|appointment|inventory)\s+slots?\b",
     ):
         closed_regions.update(m.group(1).strip() for m in re.finditer(pattern, question, re.I))
+    creative_requirements: list[CreativeRequirement] = []
+    cutoff = request.get("as_of", "")
+    latest_limit_ids = {record.source_id for record in current_limit_records(limits, cutoff)}
     for record in limits:
         raw = record.reason or ""
         sentences = tuple(s.strip() for s in re.split(r"(?<=[.!?])\s+", raw) if s.strip())
-        hard = record.max_spend_usd is not None and float(record.max_spend_usd) <= 0
+        is_signed_current = False
+        try:
+            is_signed_current = (record.source_id in latest_limit_ids and bool(record.fundable)
+                                 and "signed" in raw.casefold()
+                                 and not re.search(r"\b(?:preliminary|superseded|unapproved|draft|proposed)\b", raw, re.I)
+                                 and record.effective_on <= cutoff and record.reported_on <= cutoff)
+        except (AttributeError, TypeError):
+            pass
+        media_cue = re.compile(
+            r"\b(?:shot|render|device|pack(?:shot)?|gallery|tile|dialog|frame|footage|video|card|presenter|"
+            r"creative|visual|image|montage|screen|hero|story|asset|on-screen)\b", re.I)
+        action_cue = re.compile(
+            r"\b(?:must|needs?|requires?|not approved|cannot|can't|outside (?:its|the) clearance|"
+            r"signed for|start on|keep a later|introduce)\b", re.I)
+        has_creative_requirement = bool(is_signed_current and media_cue.search(raw) and action_cue.search(raw))
+        if has_creative_requirement:
+            creative_requirements.append(CreativeRequirement(
+                record.source_id, record.ad_id, record.scope_id, raw.strip(),
+                record.effective_on, record.reported_on))
         prohibitions = tuple(s for s in sentences if re.search(
             r"\b(?:no remaining|names the other market|not approved|outside (?:its|the) clearance|cannot (?:fill|use|run)|hard stop|not cleared|ineligible)\b", s, re.I))
+        creative_only_prohibitions = bool(has_creative_requirement and prohibitions
+                                          and all(media_cue.search(sentence) or
+                                                  re.search(r"\b(?:cannot|not approved|outside .* clearance)\b", sentence, re.I)
+                                                  for sentence in prohibitions))
+        if creative_only_prohibitions:
+            prohibitions = ()
+        hard = record.max_spend_usd is not None and float(record.max_spend_usd) <= 0
         requirements = tuple(s for s in sentences if s not in prohibitions and re.search(
             r"\b(?:requires?|needs?|only|must|approved|cleared|clearance|signed|slot)\b", s, re.I))
         if prohibitions:
@@ -377,7 +439,8 @@ def parse_rules(request: dict[str, str], limits: tuple[Any, ...]) -> ParsedRules
         capacity_unit = cap_matches[0].casefold().rstrip("s") if cap_matches else "unknown"
         constraints.append(ParsedConstraint(record.source_id, raw,
                                             "block" if hard else "approval" if requirements else "spend_limit",
-                                            hard, reason_cap, capacity_unit, requirements, prohibitions))
+                                            hard, reason_cap, capacity_unit, requirements, prohibitions,
+                                            (raw.strip(),) if has_creative_requirement else ()))
         for sentence in prohibitions:
             match = re.search(r"\b([A-Z][A-Za-z]+(?:[ -][A-Z][A-Za-z]+){0,2})\s+(?:is|are)\s+(?:closed|unavailable|out of scope)", sentence)
             if match:
@@ -406,5 +469,5 @@ def parse_rules(request: dict[str, str], limits: tuple[Any, ...]) -> ParsedRules
                        request.get("decision_deadline") or None, objective, operator, limit, terms,
                        tuple(constraints), tuple(question_conditions), int(minimum_confirmed_outcomes)
                        if minimum_confirmed_outcomes is not None else None, net_value_terms, projection_formula,
-                       exclusive_reservation, tuple(sorted(closed_regions)), tuple(assumptions),
+                       exclusive_reservation, tuple(creative_requirements), tuple(sorted(closed_regions)), tuple(assumptions),
                        tuple(errors), status, question)

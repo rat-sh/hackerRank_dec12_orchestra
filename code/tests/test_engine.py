@@ -158,6 +158,47 @@ class CampaignEngineTests(unittest.TestCase):
         metric["meets_minimum_confirmed_outcomes"] = True
         self.assertTrue(is_guardrail_pass(metric))
 
+    def test_signed_creative_clearance_is_a_fail_closed_per_placement_gate(self) -> None:
+        cases = {row["case_id"]: row for row in self._all_requests()}
+        for case_id in ("case_303", "case_93", "case_86"):
+            request = cases[case_id]
+            _, unclear_trace = build_case(self.data, request)
+            requirements = unclear_trace["parsed_rules"]["creative_requirements"]
+            self.assertTrue(requirements)
+            self.assertTrue(all(item["status"] == "unclear"
+                                for assessments in unclear_trace["creative_clearance"].values()
+                                for item in assessments))
+            self.assertEqual(unclear_trace["allocations"], [])
+            self.assertTrue(all(unclear_trace["placement_caps"][f"{item['ad_id']}|{item['scope_id']}"]["hard_stop"]
+                                for item in requirements))
+        request = cases["case_86"]
+        rules = parse_rules(request, self.data.get_limits("case_86", request["as_of"]).client)
+        self.assertEqual({item.source_id for item in rules.creative_requirements}, {"ad-limit_867", "ad-limit_868"})
+        compliant = {}
+        for requirement in rules.creative_requirements:
+            compliant.setdefault(f"{requirement.ad_id}|{requirement.scope_id}", []).append({
+                "source_id": requirement.source_id, "requirement_quote": requirement.exact_quote,
+                "status": "complies", "media_source_id": requirement.ad_id,
+                "evidence": [{"locator": "frame at 00:00", "observation": "required rider and bar are visible"}],
+            })
+        row, trace = build_case(self.data, request, creative_clearance=compliant)
+        self.assertTrue(trace["allocations"])
+        self.assertIn(trace["allocations"][0]["ad_variant_id"], {"ad_208", "ad_209"})
+        self.assertEqual(trace["allocations"][0]["scope"]["scope_id"], "scope_1106")
+
+    def test_creative_clearance_ignores_future_and_superseded_requirements(self) -> None:
+        request = {"case_id": "fixture", "as_of": "2026-01-10", "objective": "cost_per_outcome",
+                   "secondary_operator": "<=", "secondary_limit_pct": "10", "question": "Review the booking."}
+        future = SimpleNamespace(source_id="limit_future", ad_id="ad_1", scope_id="scope_1", fundable=True,
+                                 max_spend_usd=None, remaining_capacity=None,
+                                 effective_on="2026-01-11", reported_on="2026-01-10",
+                                 reason="Signed requirement: the opening frame must show the green package.")
+        superseded = SimpleNamespace(source_id="limit_old", ad_id="ad_2", scope_id="scope_2", fundable=True,
+                                     max_spend_usd=None, remaining_capacity=None,
+                                     effective_on="2026-01-08", reported_on="2026-01-08",
+                                     reason="Preliminary requirement superseded by signed handoff: show the green package.")
+        self.assertEqual(parse_rules(request, (future, superseded)).creative_requirements, ())
+
     @staticmethod
     def _all_requests():
         with (ROOT / "dataset" / "marketing_requests.csv").open(newline="", encoding="utf-8-sig") as stream:

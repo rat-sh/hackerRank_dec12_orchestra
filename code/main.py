@@ -13,7 +13,7 @@ from allocation import allocate
 from data_access import ReadOnlyDataAccess
 from limits import placement_caps
 from metrics import calculate_metrics
-from rules import ParsedRules, parse_rules
+from rules import CreativeRequirement, ParsedRules, current_limit_records, parse_rules
 from llm_layer import LLMEnhancer, usage_report
 
 
@@ -144,7 +144,10 @@ def _decision_deadline_ok(rules: ParsedRules) -> bool | None:
         return None
 
 
-def build_case(data: ReadOnlyDataAccess, request: dict[str, str]) -> tuple[dict[str, str], dict[str, Any]]:
+def build_case(data: ReadOnlyDataAccess, request: dict[str, str],
+               creative_clearance: dict[str, list[dict[str, Any]]] | None = None,
+               extracted_conditions: list[dict[str, Any]] | None = None,
+               condition_audit: dict[str, Any] | None = None) -> tuple[dict[str, str], dict[str, Any]]:
     cutoff = request["as_of"]
     scope_set = data.get_scopes(request["case_id"], cutoff)
     delivery_set = data.get_deliveries(request["case_id"], cutoff)
@@ -154,6 +157,29 @@ def build_case(data: ReadOnlyDataAccess, request: dict[str, str]) -> tuple[dict[
     ab_set = data.get_ab_tests(request["case_id"], cutoff)
     video_set = data.get_video_segments(request["case_id"], cutoff)
     rules = parse_rules(request, limit_set.client)
+    signed_limits = {record.source_id: record for record in current_limit_records(limit_set.client, cutoff)
+                     if record.fundable and "signed" in (record.reason or "").casefold()
+                     and not re.search(r"\b(?:preliminary|superseded|unapproved|draft|proposed)\b",
+                                       record.reason or "", re.I)
+                     and record.effective_on <= cutoff and record.reported_on <= cutoff}
+    source_texts = [{"source_id": "question", "text": request.get("question", "")}] + [
+        {"source_id": record.source_id, "text": record.reason or ""} for record in signed_limits.values()]
+    candidate_ids = ({scope.scope_id for scope in scope_set.client}
+                     | {delivery.ad_id for delivery in delivery_set.client})
+    from condition_rules import (apply_allocation_constraints, apply_minimum_outcome_conditions,
+                                 validate_allocation_conditions)
+    validated_conditions, rejected_conditions = validate_allocation_conditions(
+        extracted_conditions or [], source_texts, candidate_ids, request, limit_set.client)
+    active_creative_requirements = list(rules.creative_requirements)
+    for condition in validated_conditions:
+        if condition["condition_type"] != "creative_clearance":
+            continue
+        record = signed_limits[condition["source_id"]]
+        active_creative_requirements.append(CreativeRequirement(
+            record.source_id, record.ad_id, record.scope_id, condition["exact_quote"],
+            record.effective_on, record.reported_on))
+    active_creative_requirements = list({(item.source_id, item.ad_id, item.scope_id, item.exact_quote): item
+                                         for item in active_creative_requirements}.values())
     scopes, deliveries = scope_set.client, delivery_set.client
     closed_regions = {region.casefold() for region in rules.closed_regions}
     request_metrics = dict(request)
@@ -165,9 +191,39 @@ def build_case(data: ReadOnlyDataAccess, request: dict[str, str]) -> tuple[dict[
         for term in rules.net_value_terms
     ]
     request_metrics["_net_value_projection_formula"] = rules.net_value_projection_formula
-    request_metrics["_minimum_confirmed_outcomes"] = rules.minimum_confirmed_outcomes
+    active_minimum, minimum_by_ad = apply_minimum_outcome_conditions(
+        rules.minimum_confirmed_outcomes, validated_conditions)
+    request_metrics["_minimum_confirmed_outcomes"] = active_minimum
+    request_metrics["_minimum_confirmed_outcomes_by_ad"] = minimum_by_ad
     metrics = calculate_metrics(request_metrics, scopes, deliveries, outcome_set.client, secondary_set.client)
     caps = placement_caps(scopes, limit_set.client, metrics, rules)
+    apply_allocation_constraints(caps, validated_conditions)
+    clearance_trace: dict[str, list[dict[str, Any]]] = {}
+    clearance_by_key = creative_clearance or {}
+    for requirement in active_creative_requirements:
+        key = f"{requirement.ad_id}|{requirement.scope_id}"
+        records = clearance_by_key.get(key, [])
+        assessed = next((item for item in records if item.get("source_id") == requirement.source_id
+                         and item.get("requirement_quote") == requirement.exact_quote), None)
+        if assessed is None:
+            assessed = {"status": "unclear", "source_id": requirement.source_id,
+                        "requirement_quote": requirement.exact_quote,
+                        "reason": "No validated media clearance assessment is available.", "evidence": []}
+        clearance_trace.setdefault(key, []).append(assessed)
+        placement = caps.get((requirement.ad_id, requirement.scope_id))
+        metric = next((item for item in metrics if item["ad_id"] == requirement.ad_id
+                       and item["scope_id"] == requirement.scope_id), None)
+        if metric is not None:
+            metric.setdefault("creative_clearance_status", []).append(assessed.get("status", "unclear"))
+            if assessed.get("status") != "complies":
+                metric["fundable"] = False
+        if placement is not None:
+            placement.setdefault("creative_clearance", []).append(assessed)
+            if assessed.get("status") != "complies":
+                placement["hard_stop"] = True
+                placement["cap_usd"] = 0.0
+                placement.setdefault("prohibitions", []).append(
+                    "Signed creative clearance is " + str(assessed.get("status", "unclear")) + "; do not fund.")
     closed_scope_ids = {scope.scope_id for scope in scopes
                         if scope.region and scope.region.casefold() in closed_regions}
     for (ad_id, scope_id), placement in caps.items():
@@ -257,6 +313,17 @@ def build_case(data: ReadOnlyDataAccess, request: dict[str, str]) -> tuple[dict[
                      for source_id in metric["source_ids"]})
     for term in rules.net_value_terms:
         refs[term.source_id] = f"Signed per-ad contribution effective {term.effective_on}, reported {term.reported_on}: {term.quote}"
+    for key, assessments in clearance_trace.items():
+        for assessment in assessments:
+            media_source_id = assessment.get("media_source_id")
+            if media_source_id:
+                refs[media_source_id] = "Delivered creative inspected for signed placement clearance"
+            refs[assessment["source_id"]] = (f"Signed creative requirement effective for {key}: "
+                                              f"{assessment['requirement_quote']}")
+            for evidence in assessment.get("evidence", []):
+                if media_source_id:
+                    refs[media_source_id] = (f"{evidence.get('locator', 'visual evidence')}: "
+                                             f"{evidence.get('observation', 'Delivered creative visual evidence')}")
     for item in completed:
         refs.update({source_id: "Completed comparison assignment record" for source_id in item["source_ids"]})
     refs.update({record.source_id: "Applicable ad spend, capacity, approval, or test rule"
@@ -275,6 +342,14 @@ def build_case(data: ReadOnlyDataAccess, request: dict[str, str]) -> tuple[dict[
                       f"({request['decision_deadline']}).")
     if rules.errors:
         rationale += " Some rule text could not be validated; see the trace before relying on proposed test terms."
+    unclear_clearance = [key for key, assessments in clearance_trace.items()
+                         if any(item.get("status") == "unclear" for item in assessments)]
+    failed_clearance = [key for key, assessments in clearance_trace.items()
+                        if any(item.get("status") == "does_not" for item in assessments)]
+    if unclear_clearance:
+        rationale += " Creative clearance is unclear for " + ", ".join(unclear_clearance) + "; those ads were not funded."
+    if failed_clearance:
+        rationale += " Creative clearance failed for " + ", ".join(failed_clearance) + "; those ads were not funded."
     rationale += f" Unallocated budget: {unallocated:.2f} USD."
     row = {"case_id": request["case_id"], "allocations_json": _json(allocations),
            "unallocated_budget_usd": f"{unallocated:.2f}",
@@ -287,6 +362,12 @@ def build_case(data: ReadOnlyDataAccess, request: dict[str, str]) -> tuple[dict[
              "source_ids": sorted(refs), "metrics": metrics,
              "placement_caps": {f"{ad_id}|{scope_id}": cap for (ad_id, scope_id), cap in caps.items()},
              "guardrails": guardrails, "allocations": allocations,
+             "creative_clearance": clearance_trace,
+             "allocation_conditions": validated_conditions,
+             "condition_extraction": {"accepted": len(validated_conditions),
+                                      "rejected": len(rejected_conditions),
+                                      "rejections": rejected_conditions,
+                                      "model_status": (condition_audit or {}).get("status", "not_requested")},
              "unallocated_budget_usd": unallocated, "output_row": row}
     return row, trace
 
@@ -327,8 +408,39 @@ def main() -> None:
     calls_at_start = len(enhancer.budget.report()["calls"]) if enhancer else 0
     rows = []
     for request in requests:
-        row, trace = build_case(data, request)
+        clearance_results = None
+        extracted_conditions = None
+        condition_audit = None
+        clearance_audit = None
         if enhancer:
+            limits = data.get_limits(request["case_id"], request["as_of"]).client
+            rules = parse_rules(request, limits)
+            scopes = data.get_scopes(request["case_id"], request["as_of"]).client
+            deliveries = data.get_deliveries(request["case_id"], request["as_of"]).client
+            candidate_ids = {scope.scope_id for scope in scopes} | {delivery.ad_id for delivery in deliveries}
+            extracted_conditions, condition_audit = enhancer.extract_allocation_conditions(
+                request, limits, candidate_ids)
+            requirements = list(rules.creative_requirements)
+            signed_limits = {item.source_id: item for item in current_limit_records(limits, request["as_of"])
+                             if item.fundable
+                             and "signed" in (item.reason or "").casefold()
+                             and not re.search(r"\b(?:preliminary|superseded|unapproved|draft|proposed)\b",
+                                               item.reason or "", re.I)
+                             and item.effective_on <= request["as_of"] and item.reported_on <= request["as_of"]}
+            for condition in extracted_conditions:
+                if condition.get("condition_type") == "creative_clearance":
+                    record = signed_limits.get(condition["source_id"])
+                    if record:
+                        requirements.append(CreativeRequirement(
+                            record.source_id, record.ad_id, record.scope_id, condition["exact_quote"],
+                            record.effective_on, record.reported_on))
+            requirements = list({(item.source_id, item.ad_id, item.scope_id, item.exact_quote): item
+                                 for item in requirements}.values())
+            clearance_results, clearance_audit = enhancer.assess_case_clearances(
+                tuple(requirements), request, data)
+        row, trace = build_case(data, request, clearance_results, extracted_conditions, condition_audit)
+        if enhancer:
+            trace["clearance_run"] = clearance_audit
             calls_before = len(enhancer.budget.report()["calls"])
             enhanced_row, llm_trace = enhancer.enhance_case(request, row, trace, data)
             row = enhanced_row
