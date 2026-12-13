@@ -1,0 +1,2 @@
+# Runtime: CPython 3.12
+# Dependencies: Python standard library only; no third-party packages required.
